@@ -14,9 +14,30 @@
 
 ## 消息查询机制 (`wechat_cli/core/messages.py`)
 
-1. **查询入口**: `collect_chat_history()` 会循环遍历消息数据库，执行 SQL 查询 `_query_messages()` 获取消息。
+1. **查询入口**: `collect_chat_history()` 会循环遍历消息数据库，执行 SQL 查询 `_query_messages()` 获取消息；返回 `(lines, failures, metas)` 三元组。
 2. **格式化逻辑**: 每条记录通过 `_build_history_line()` 组装，并调用 `_format_message_text()` 解析正文。
 3. **媒体路径解析**: 若使用 `--media` 参数，会调用 `_resolve_media_path()` 去推测对应的图片/文件位置。
+
+### history JSON 的小程序 meta 字段（消费方对齐约定，单一落点）
+
+`wechat-cli history --format json` 在原有键之外新增顶层 `meta` 数组，供 MCP/Node 侧消费：
+
+- **对齐规则**: `meta[i]` 与 `messages[i]` 按下标一一对应（同长度、同分页顺序）；非小程序行为 `null`。`messages` 文本行、`failures`、`count/offset/limit` 及 `--format text` 输出与本约定引入前逐字节一致（expand 式，旧消费方零感知）。
+- **触发条件**: `local_type` base=49 且 sub ∈ {33, 36, 44}，且解压后 XML 的 `appmsg/type` 同属该集合（`_extract_miniapp_meta()`，字段来源见 `docs/research/2026-12-09-wechat-miniapp-message-raw-content.md` 实测表）。
+- **字段形状**（固定 7 键，取不到即为 `null`，不省略键）:
+
+  | 键 | 来源 XML 路径 | 说明 |
+  |---|---|---|
+  | `gh_id` | `appmsg/sourceusername`（回退 `weappinfo/username`） | 小程序原始 ID `gh_…@app`，稳定标识 |
+  | `appid` | `weappinfo/appid`（回退 `appmsg/@appid`） | wx 形式 AppID，样本中常为空 |
+  | `title` | `appmsg/title` | 分享卡片标题 |
+  | `des` | `appmsg/des` | 描述（常为小程序名） |
+  | `pagepath` | `weappinfo/pagepath` | 落地页面路径 |
+  | `version` | `weappinfo/version` | 小程序包版本号（字符串） |
+  | `icon_url` | `weappinfo/weappiconurl` | 图标公开直链 |
+
+- **降级策略**: 小程序行内容解不开/XML 解析失败 → `meta[i]=null` 并向 `failures` 追加一条 `local_id=…` warning，不中断整次查询。
+- `search` 输出本次不含 meta（另一张票的范围）。
 
 ### 媒体文件匹配缺陷 (Bug 分析)
 工具在解析图片(`Type=3`)、视频(`Type=43`)或语音(`Type=34`)时，并没有真正从消息的 XML 中解析出文件名或哈希值，而是采用了一种非常粗暴的**目录枚举匹配**策略：
