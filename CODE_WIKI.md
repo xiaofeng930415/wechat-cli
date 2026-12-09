@@ -22,8 +22,8 @@
 
 `wechat-cli history --format json` 在原有键之外新增顶层 `meta` 数组，供 MCP/Node 侧消费：
 
-- **对齐规则**: `meta[i]` 与 `messages[i]` 按下标一一对应（同长度、同分页顺序）；非小程序行为 `null`。`messages` 文本行、`failures`、`count/offset/limit` 及 `--format text` 输出与本约定引入前逐字节一致（expand 式，旧消费方零感知）。
-- **触发条件**: `local_type` base=49 且 sub ∈ {33, 36, 44}，且解压后 XML 的 `appmsg/type` 同属该集合（`_extract_miniapp_meta()`，字段来源见 `docs/research/2026-12-09-wechat-miniapp-message-raw-content.md` 实测表）。
+- **对齐规则**: `meta[i]` 与 `messages[i]` 按下标一一对应（同长度、同分页顺序）；非小程序行为 `null`。在无解析失败行的窗口内，`messages` 文本行、`failures`、`count/offset/limit` 及 `--format text` 输出与本约定引入前逐字节一致（expand 式，旧消费方零感知）；若窗口内存在解不开/XML 解析失败的小程序行，`failures` 会按下面的降级策略追加 warning——这是契约内行为，不属于兼容性破坏。
+- **触发条件**: `local_type` base=49 且 sub ∈ {33, 36, 44}，且解压后 XML 的 `appmsg/type` 同属该集合（`_extract_miniapp_meta()`，字段来源见 `docs/research/2026-12-09-wechat-miniapp-message-raw-content.md` 实测表）。注意：文本行对 `[小程序]` 的判定以 XML `appmsg/type` 为准，而 meta 触发额外把 `local_type` sub ∈ {33, 36, 44} 当硬门，两者不一致时会出现 kind=miniapp 而 `meta=null` 且**不追加告警**的形态（概率低）；消费方必须按 meta 缺失容错，不能把 `meta=null` 当成“这不是小程序消息”的判定依据。
 - **字段形状**（固定 7 键，取不到即为 `null`，不省略键）:
 
   | 键 | 来源 XML 路径 | 说明 |

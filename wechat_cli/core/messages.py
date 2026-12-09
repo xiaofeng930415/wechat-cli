@@ -178,6 +178,9 @@ def _parse_int(value, fallback=0):
         return fallback
 
 
+MINIAPP_APP_TYPES = (33, 36, 44)
+
+
 def _format_app_message_text(content, local_type, is_group, chat_username, chat_display_name, names, _display_name_fn, resolve_media=False, db_dir=None, create_time_ts=0):
     if not content or '<appmsg' not in content:
         return None
@@ -225,14 +228,11 @@ def _format_app_message_text(content, local_type, is_group, chat_username, chat_
         return f"[文件] {title}" if title else "[文件]"
     if app_type == 5:
         return f"[链接] {title}" if title else "[链接]"
-    if app_type in (33, 36, 44):
+    if app_type in MINIAPP_APP_TYPES:
         return f"[小程序] {title}" if title else "[小程序]"
     if title:
         return f"[链接/文件] {title}"
     return "[链接/文件]"
-
-
-MINIAPP_APP_TYPES = (33, 36, 44)
 
 
 def _extract_miniapp_meta(content, local_type, local_id=None):
@@ -738,7 +738,8 @@ def _collect_blob_keyword_entries(conn, ctx, names, keyword, id_to_username, dis
     CODE_WIKI 与 docs/research/2026-12-09-wechat-miniapp-message-raw-content.md）。
     这里先用 SQL 收窄候选（时间窗 + 类型过滤 + typeof='blob' + 扫描上限），
     再复用 decompress_content 在 Python 侧对解压后的**原始内容**做大小写不敏感
-    子串比对（对齐 SQLite ASCII 大小写不敏感 LIKE 语义），命中行仍走
+    子串比对（仅在 ASCII 范围内对齐 SQLite 大小写不敏感 LIKE 语义；Python str.lower()
+    是 Unicode 感知的，非 ASCII 字符的折叠行为与 SQLite LIKE 并不相同），命中行仍走
     _build_search_entry 输出既有格式化行。返回 (entries, note)：note 为扫描封顶
     或解压失败的诚实告警（登记盲区，不谎称全覆盖），可为 None。
     """
