@@ -227,6 +227,54 @@ def _format_app_message_text(content, local_type, is_group, chat_username, chat_
     return "[链接/文件]"
 
 
+MINIAPP_APP_TYPES = (33, 36, 44)
+
+
+def _extract_miniapp_meta(content, local_type, local_id=None):
+    """从解压后的 appmsg XML 提取小程序元数据（type 33/36/44）。
+
+    返回 (meta, warning):
+    - 非小程序行: (None, None)
+    - 小程序行解析成功: (dict, None)，dict 固定 7 个键，缺值字段为 None
+    - 小程序行解析失败: (None, warning_str)，调用方据此降级，不中断整次查询
+    """
+    base_type, sub_type = _split_msg_type(local_type)
+    if base_type != 49 or sub_type not in MINIAPP_APP_TYPES:
+        return None, None
+    tag = f"local_id={local_id}" if local_id is not None else "appmsg"
+    if not content or '<appmsg' not in content:
+        return None, f"{tag}: 小程序消息内容不可解，meta=null"
+    root = _parse_xml_root(content)
+    if root is None:
+        return None, f"{tag}: 小程序 XML 解析失败，meta=null"
+    appmsg = root.find('.//appmsg')
+    if appmsg is None:
+        return None, f"{tag}: 小程序 XML 缺少 appmsg 节点，meta=null"
+    app_type = _parse_int((appmsg.findtext('type') or '').strip(), sub_type)
+    if app_type not in MINIAPP_APP_TYPES:
+        return None, None
+
+    def _field(node, path, collapse=False):
+        if node is None:
+            return None
+        raw = (node.findtext(path) or '').strip()
+        if not raw:
+            return None
+        return _collapse_text(raw) if collapse else raw
+
+    weapp = appmsg.find('weappinfo')
+    meta = {
+        'gh_id': _field(appmsg, 'sourceusername') or _field(weapp, 'username'),
+        'appid': _field(weapp, 'appid') or (appmsg.get('appid') or '').strip() or None,
+        'title': _field(appmsg, 'title', collapse=True),
+        'des': _field(appmsg, 'des', collapse=True),
+        'pagepath': _field(weapp, 'pagepath'),
+        'version': _field(weapp, 'version'),
+        'icon_url': _field(weapp, 'weappiconurl'),
+    }
+    return meta, None
+
+
 def _format_voip_message_text(content):
     if not content or '<voip' not in content:
         return None
@@ -600,9 +648,13 @@ def _build_history_line(row, ctx, names, id_to_username, display_name_fn, resolv
     sender_label = _resolve_sender_label(
         real_sender_id, sender, ctx['is_group'], ctx['username'], ctx['display_name'], names, id_to_username, display_name_fn
     )
+    try:
+        meta, meta_warning = _extract_miniapp_meta(content, local_type, local_id)
+    except Exception as e:
+        meta, meta_warning = None, f"local_id={local_id}: 小程序 meta 提取异常: {e}"
     if sender_label:
-        return create_time, f'[{time_str}] {sender_label}: {text}'
-    return create_time, f'[{time_str}] {text}'
+        return create_time, f'[{time_str}] {sender_label}: {text}', meta, meta_warning
+    return create_time, f'[{time_str}] {text}', meta, meta_warning
 
 
 def _build_search_entry(row, ctx, names, id_to_username, display_name_fn, resolve_media=False, db_dir=None):
@@ -634,6 +686,7 @@ def _build_search_entry(row, ctx, names, id_to_username, display_name_fn, resolv
 # ---- 聊天记录查询 ----
 
 def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None, limit=20, offset=0, msg_type_filter=None, resolve_media=False, db_dir=None):
+    """返回 (lines, failures, metas)；metas 与 lines 按行下标对齐，非小程序行为 None。"""
     collected = []
     failures = []
     candidate_limit = _candidate_page_size(limit, offset)
@@ -652,7 +705,10 @@ def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None
                     fetch_offset += len(rows)
                     for row in rows:
                         try:
-                            collected.append(_build_history_line(row, table_ctx, names, id_to_username, display_name_fn, resolve_media=resolve_media, db_dir=db_dir))
+                            entry = _build_history_line(row, table_ctx, names, id_to_username, display_name_fn, resolve_media=resolve_media, db_dir=db_dir)
+                            if entry[3]:
+                                failures.append(entry[3])
+                            collected.append(entry[:3])
                         except Exception as e:
                             failures.append(f"local_id={row[0]}: {e}")
                         if len(collected) - before >= candidate_limit:
@@ -663,7 +719,7 @@ def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None
             failures.append(f"{table_ctx['db_path']}: {e}")
 
     paged = _page_ranked_entries(collected, limit, offset)
-    return [line for _, line in paged], failures
+    return [line for _, line, _ in paged], failures, [meta for _, _, meta in paged]
 
 
 # ---- 搜索查询 ----
