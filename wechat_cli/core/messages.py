@@ -17,6 +17,11 @@ _XML_UNSAFE_RE = re.compile(r'<!DOCTYPE|<!ENTITY', re.IGNORECASE)
 _XML_PARSE_MAX_LEN = 20000
 _QUERY_LIMIT_MAX = 500
 _HISTORY_QUERY_BATCH_SIZE = 500
+# search 关键词路径：压缩 BLOB 行每表最多解压比对的候选行数上限。
+# SQL LIKE 对 WCDB 压缩 BLOB 恒不命中，需要拉回 Python 解压匹配；
+# 上限防止大群表（数十万行）全量解压大扫（实测 76k 行/16.8k blob 分片
+# 取 5000 候选 ≈ 140ms 查询 + ≈30ms 解压）。
+_SEARCH_BLOB_SCAN_LIMIT = 5000
 
 # 消息类型过滤映射: 名称 -> (base_type,) 或 (base_type, sub_type)
 MSG_TYPE_FILTERS = {
@@ -724,6 +729,64 @@ def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None
 
 # ---- 搜索查询 ----
 
+def _collect_blob_keyword_entries(conn, ctx, names, keyword, id_to_username, display_name_fn,
+                                  start_ts=None, end_ts=None, candidate_limit=20,
+                                  msg_type_filter=None, exclude_local_ids=None, scan_limit=None):
+    """压缩/二进制存储行的关键词解压匹配（search 专用候选通路）。
+
+    SQL `message_content LIKE` 对 zstd 等压缩 BLOB 行恒不命中（实测，见嵌套仓
+    CODE_WIKI 与 docs/research/2026-12-09-wechat-miniapp-message-raw-content.md）。
+    这里先用 SQL 收窄候选（时间窗 + 类型过滤 + typeof='blob' + 扫描上限），
+    再复用 decompress_content 在 Python 侧对解压后的**原始内容**做大小写不敏感
+    子串比对（对齐 SQLite ASCII 大小写不敏感 LIKE 语义），命中行仍走
+    _build_search_entry 输出既有格式化行。返回 (entries, note)：note 为扫描封顶
+    或解压失败的诚实告警（登记盲区，不谎称全覆盖），可为 None。
+    """
+    if not _is_safe_msg_table_name(ctx['table_name']):
+        raise ValueError(f"非法消息表名: {ctx['table_name']}")
+    if scan_limit is None:
+        scan_limit = _SEARCH_BLOB_SCAN_LIMIT
+    clauses, params = _build_message_filters(start_ts, end_ts, '', msg_type_filter)
+    clauses.append("typeof(message_content) = 'blob'")
+    sql = f"""
+        SELECT local_id, local_type, create_time, real_sender_id, message_content,
+               WCDB_CT_message_content, packed_info_data
+        FROM [{ctx['table_name']}]
+        WHERE {' AND '.join(clauses)}
+        ORDER BY create_time DESC
+        LIMIT ?
+    """
+    rows = conn.execute(sql, (*params, scan_limit)).fetchall()
+    entries = []
+    undecodable = 0
+    keyword_lower = keyword.lower()
+    for row in rows:
+        if exclude_local_ids and row[0] in exclude_local_ids:
+            continue
+        try:
+            content = decompress_content(row[4], row[5])
+        except Exception:
+            # 如 ct=10 lz4 在缺少 lz4 依赖的环境会抛 ImportError：按解压失败登记盲区
+            content = None
+        if content is None:
+            undecodable += 1
+            continue
+        if keyword_lower not in content.lower():
+            continue
+        formatted = _build_search_entry(row, ctx, names, id_to_username, display_name_fn)
+        if formatted:
+            entries.append(formatted)
+            if len(entries) >= candidate_limit:
+                break
+    note = None
+    if len(rows) >= scan_limit:
+        note = f"压缩消息候选已扫描上限 {scan_limit} 行，更早的压缩消息未做关键词匹配（建议加时间窗）"
+    if undecodable:
+        suffix = f"{undecodable} 行压缩内容解压失败（如缺 lz4 依赖或数据损坏），无法参与关键词匹配"
+        note = f"{note}；{suffix}" if note else suffix
+    return entries, note
+
+
 def _collect_search_entries(conn, contexts, names, keyword, display_name_fn, start_ts=None, end_ts=None, candidate_limit=20, msg_type_filter=None):
     collected = []
     failures = []
@@ -734,12 +797,14 @@ def _collect_search_entries(conn, contexts, names, keyword, display_name_fn, sta
         try:
             fetch_offset = 0
             before = len(collected)
+            seen_local_ids = set()
             while len(collected) - before < candidate_limit:
                 rows = _query_messages(conn, ctx['table_name'], start_ts=start_ts, end_ts=end_ts, keyword=keyword, limit=batch_size, offset=fetch_offset, msg_type_filter=msg_type_filter)
                 if not rows:
                     break
                 fetch_offset += len(rows)
                 for row in rows:
+                    seen_local_ids.add(row[0])
                     formatted = _build_search_entry(row, ctx, names, id_to_username, display_name_fn)
                     if formatted:
                         collected.append(formatted)
@@ -747,6 +812,17 @@ def _collect_search_entries(conn, contexts, names, keyword, display_name_fn, sta
                             break
                 if len(rows) < batch_size:
                     break
+            # 压缩 BLOB 候选通路：LIKE 恒不命中的行在这里解压后 Python 侧比对。
+            # 与明文 LIKE 通路按 local_id 去重，命中并入同一候选集（超集，不多召）。
+            if keyword:
+                blob_entries, blob_note = _collect_blob_keyword_entries(
+                    conn, ctx, names, keyword, id_to_username, display_name_fn,
+                    start_ts=start_ts, end_ts=end_ts, candidate_limit=candidate_limit,
+                    msg_type_filter=msg_type_filter, exclude_local_ids=seen_local_ids,
+                )
+                collected.extend(blob_entries)
+                if blob_note:
+                    failures.append(f"{ctx['display_name']}: {blob_note}")
         except Exception as e:
             failures.append(f"{ctx['display_name']}: {e}")
     return collected, failures

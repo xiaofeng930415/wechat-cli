@@ -39,6 +39,11 @@
 - **降级策略**: 小程序行内容解不开/XML 解析失败 → `meta[i]=null` 并向 `failures` 追加一条 `local_id=…` warning，不中断整次查询。
 - `search` 输出本次不含 meta（另一张票的范围）。
 
+### search 关键词匹配与压缩 BLOB（票 03 修复）
+
+- **策略**：明文通路保持 SQL `message_content LIKE` 原行为不变；压缩行（`typeof(message_content)='blob'`，zstd/WCDB 存储，LIKE 恒不命中）走 `_collect_blob_keyword_entries` 互补通路：SQL 先按时间窗/类型过滤/`LIMIT _SEARCH_BLOB_SCAN_LIMIT=5000`（每表取最近 5000 条 blob 候选，实测 76k 行/16.8k blob 分片约 0.15–0.25s）收窄，再复用 `decompress_content` 候选内解压，Python 侧对解压后**原始内容**做大小写不敏感子串比对（对齐 LIKE 语义；`des`/`sourcedisplayname` 等 XML 非展示字段也可命中）；与 LIKE 通路已收的行按 local_id 去重后并入原有分页。search 行格式与 JSON schema 不变。
+- **已知盲区（会如实出现在 `failures` 告警里，不谎称全覆盖）**：无时间窗且压缩消息超出每表 5000 行扫描上限时，更早的压缩行不参与关键词匹配（建议加时间窗翻页）；解压失败的行（损坏 blob，或 ct=10 lz4 行——当前 venv 未装 lz4 模块）无法命中。
+
 ### 媒体文件匹配缺陷 (Bug 分析)
 工具在解析图片(`Type=3`)、视频(`Type=43`)或语音(`Type=34`)时，并没有真正从消息的 XML 中解析出文件名或哈希值，而是采用了一种非常粗暴的**目录枚举匹配**策略：
 
